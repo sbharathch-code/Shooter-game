@@ -1,0 +1,748 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Z Shooter - Horde Combat</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #14171f; font-family: 'Segoe UI', Roboto, Arial, sans-serif; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  #ui {
+    position: absolute; top: 0; left: 0; width: 100%; padding: 14px 16px;
+    display: flex; justify-content: space-between; align-items: center;
+    pointer-events: none; z-index: 5;
+  }
+  .pill {
+    background: rgba(15, 20, 30, 0.82); border: 2px solid #3b82f6;
+    color: #fff; padding: 6px 14px; border-radius: 20px;
+    font-weight: 800; font-size: 14px; letter-spacing: 0.5px;
+    box-shadow: 0 4px 10px rgba(0,0,0,0.4);
+  }
+  .pill.gold { border-color: #facc15; color: #fde047; }
+  #overlay {
+    position: absolute; inset: 0; background: rgba(10, 12, 18, 0.86);
+    display: flex; flex-direction: column; justify-content: center; align-items: center;
+    z-index: 10; text-align: center; padding: 24px;
+  }
+  #overlay h1 {
+    font-size: 34px; font-weight: 900; color: #38bdf8;
+    text-shadow: 0 4px 0 #1e3a8a, 0 8px 20px rgba(56,189,248,0.5);
+    margin-bottom: 6px; letter-spacing: 1px;
+  }
+  #overlay h2 {
+    font-size: 16px; color: #facc15; margin-bottom: 18px; letter-spacing: 2px;
+  }
+  #overlay p {
+    color: #cbd5e1; font-size: 14px; max-width: 300px; line-height: 1.5; margin-bottom: 24px;
+  }
+  .btn {
+    background: linear-gradient(180deg, #3b82f6 0%, #1d4ed8 100%);
+    color: #fff; border: 2px solid #93c5fd; border-radius: 14px;
+    padding: 14px 36px; font-size: 18px; font-weight: 900;
+    box-shadow: 0 6px 0 #1e3a8a, 0 10px 20px rgba(0,0,0,0.5);
+    cursor: pointer;
+  }
+  .btn:active {
+    transform: translateY(3px);
+  }
+</style>
+</head>
+<body>
+<div id="ui">
+  <div class="pill" id="waveText">WAVE 1</div>
+  <div class="pill gold" id="squadText">SQUAD: 1 | PWR: 1</div>
+  <div class="pill" id="scoreText">0</div>
+</div>
+
+<div id="overlay">
+  <h1 id="titleText">LAST COMBAT</h1>
+  <h2 id="subText">Z SHOOTER</h2>
+  <p id="descText">Drag Left / Right to steer.<br>Shoot <b>+1 Blue</b> blocks to add soldiers &amp; <b>+99 Yellow</b> blocks for mega firepower!</p>
+  <button class="btn" id="startBtn">START BATTLE</button>
+</div>
+
+<canvas id="game"></canvas>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const waveEl = document.getElementById('waveText');
+const squadEl = document.getElementById('squadText');
+const scoreEl = document.getElementById('scoreText');
+const overlay = document.getElementById('overlay');
+const titleText = document.getElementById('titleText');
+const subText = document.getElementById('subText');
+const descText = document.getElementById('descText');
+const startBtn = document.getElementById('startBtn');
+
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width = W * DPR;
+  canvas.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// Lightweight WebAudio SFX
+let audioCtx = null;
+function playTone(freq, type, dur, vol = 0.05) {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(40, freq * 0.4), audioCtx.currentTime + dur);
+    gain.gain.setValueAtTime(vol, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start();
+    osc.stop(audioCtx.currentTime + dur);
+  } catch (e) {}
+}
+
+// Perspective helpers (t: 0 at horizon, 1 at bottom)
+const Y_TOP_RATIO = 0.13;
+const Y_BOT_RATIO = 0.90;
+function projY(t) {
+  return H * (Y_TOP_RATIO + (Y_BOT_RATIO - Y_TOP_RATIO) * t);
+}
+function scaleAt(t) {
+  return 0.42 + 0.58 * t;
+}
+function roadHalfW(t) {
+  return W * 0.44 * scaleAt(t);
+}
+function projX(nx, t) {
+  return W * 0.5 + nx * roadHalfW(t);
+}
+
+// Game State
+let running = false;
+let wave = 1;
+let score = 0;
+let playerNx = 0;
+let squadCount = 1;
+let bulletDamage = 1;
+let fireInterval = 0.16;
+let fireTimer = 0;
+let tileOffset = 0;
+let shakeTime = 0;
+
+let bullets = [];
+let zombies = [];
+let gates = [];
+let barrier = null;
+let boss = null;
+let particles = [];
+let floaters = [];
+
+function addFloater(text, x, y, color = '#fff') {
+  floaters.push({ text, x, y, color, life: 0.75 });
+}
+
+function addParticles(x, y, color, count = 6) {
+  for (let i = 0; i < count; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const sp = 40 + Math.random() * 140;
+    particles.push({
+      x, y,
+      vx: Math.cos(a) * sp,
+      vy: Math.sin(a) * sp - 30,
+      size: 2.5 + Math.random() * 3.5,
+      color,
+      life: 0.35 + Math.random() * 0.25
+    });
+  }
+}
+
+function setupWave(w) {
+  bullets = [];
+  zombies = [];
+  gates = [];
+  particles = [];
+  floaters = [];
+  fireTimer = 0;
+
+  // Left (+1 Blue) and Right (+99 Yellow) side blocks along the corridor
+  const rows = 9;
+  for (let i = 0; i < rows; i++) {
+    const t = 0.08 + i * 0.068;
+    const blueHp = Math.ceil((3 + w * 2) * (1 + (rows - i) * 0.08));
+    gates.push({
+      side: 'left',
+      nx: -0.77,
+      t,
+      hp: blueHp,
+      maxHp: blueHp,
+      label: '+1',
+      rewardType: 'squad',
+      rewardVal: 1
+    });
+
+    const yellowHp = Math.ceil((18 + w * 10) * (1 + (rows - i) * 0.1));
+    gates.push({
+      side: 'right',
+      nx: 0.77,
+      t,
+      hp: yellowHp,
+      maxHp: yellowHp,
+      label: '+99',
+      rewardType: 'power',
+      rewardVal: 2
+    });
+  }
+
+  // Hazard Barrier Gate in middle
+  const barHp = 35 + w * 25;
+  barrier = {
+    t: 0.56,
+    hp: barHp,
+    maxHp: barHp,
+    speed: 0.012 + w * 0.002
+  };
+
+  // Dense Skull Zombie Horde in center lane
+  const hordeCount = 55 + w * 20;
+  for (let i = 0; i < hordeCount; i++) {
+    const col = (Math.random() - 0.5) * 0.96;
+    const rowT = 0.04 + Math.random() * 0.48;
+    zombies.push({
+      nx: col,
+      t: rowT,
+      hp: 1 + Math.floor(w * 0.6),
+      speed: 0.022 + w * 0.0025 + Math.random() * 0.006,
+      wobble: Math.random() * Math.PI * 2
+    });
+  }
+
+  // Boss at back of horde
+  const bossHp = 120 + w * 90;
+  boss = {
+    nx: 0,
+    t: 0.03,
+    hp: bossHp,
+    maxHp: bossHp,
+    speed: 0.015 + w * 0.0015
+  };
+
+  updateHUD();
+}
+
+function updateHUD() {
+  waveEl.textContent = `WAVE ${wave}`;
+  squadEl.textContent = `SQUAD: ${squadCount} | PWR: ${bulletDamage}`;
+  scoreEl.textContent = `${score}`;
+}
+
+function startNewGame(keepProgress = false) {
+  if (!keepProgress) {
+    wave = 1;
+    score = 0;
+    squadCount = 1;
+    bulletDamage = 1;
+    fireInterval = 0.16;
+    playerNx = 0;
+  }
+  setupWave(wave);
+  overlay.style.display = 'none';
+  running = true;
+}
+
+startBtn.addEventListener('click', () => {
+  const nextWaveMode = startBtn.dataset.mode === 'next';
+  startNewGame(nextWaveMode);
+});
+
+// Touch & Mouse Controls
+let dragging = false;
+let lastPointerX = 0;
+
+function onPointerDown(clientX) {
+  dragging = true;
+  lastPointerX = clientX;
+}
+function onPointerMove(clientX) {
+  if (!dragging || !running) return;
+  const dx = clientX - lastPointerX;
+  lastPointerX = clientX;
+  const sensitivity = 1.65 / roadHalfW(0.95);
+  playerNx = Math.max(-0.82, Math.min(0.82, playerNx + dx * sensitivity));
+}
+function onPointerUp() {
+  dragging = false;
+}
+
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  if (e.touches.length > 0) onPointerDown(e.touches[0].clientX);
+}, { passive: false });
+canvas.addEventListener('touchmove', e => {
+  e.preventDefault();
+  if (e.touches.length > 0) onPointerMove(e.touches[0].clientX);
+}, { passive: false });
+canvas.addEventListener('touchend', onPointerUp);
+
+canvas.addEventListener('mousedown', e => onPointerDown(e.clientX));
+window.addEventListener('mousemove', e => onPointerMove(e.clientX));
+window.addEventListener('mouseup', onPointerUp);
+
+function spawnBullets() {
+  const displaySoldiers = Math.min(squadCount, 12);
+  const spread = Math.min(0.24, (displaySoldiers - 1) * 0.025);
+  for (let i = 0; i < displaySoldiers; i++) {
+    const frac = displaySoldiers === 1 ? 0 : (i / (displaySoldiers - 1) - 0.5);
+    const bNx = Math.max(-0.88, Math.min(0.88, playerNx + frac * spread));
+    bullets.push({
+      nx: bNx,
+      t: 0.93,
+      dmg: bulletDamage * Math.max(1, Math.ceil(squadCount / 12)),
+      isMega: bulletDamage >= 3
+    });
+  }
+  playTone(540, 'square', 0.04, 0.025);
+}
+
+function update(dt) {
+  tileOffset = (tileOffset + dt * 0.25) % 1;
+  if (shakeTime > 0) shakeTime -= dt;
+
+  // Auto-fire
+  fireTimer -= dt;
+  if (fireTimer <= 0) {
+    spawnBullets();
+    fireTimer = fireInterval;
+  }
+
+  // Update bullets
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const b = bullets[i];
+    b.t -= dt * 1.15;
+    if (b.t < 0.02) {
+      bullets.splice(i, 1);
+      continue;
+    }
+
+    let hit = false;
+
+    // Check Side Gates (+1 Blue & +99 Yellow)
+    for (let g = gates.length - 1; g >= 0; g--) {
+      const gate = gates[g];
+      if (Math.abs(b.t - gate.t) < 0.028 && Math.abs(b.nx - gate.nx) < 0.17) {
+        gate.hp -= b.dmg;
+        hit = true;
+        const gx = projX(gate.nx, gate.t);
+        const gy = projY(gate.t);
+        addParticles(gx, gy, gate.side === 'left' ? '#60a5fa' : '#facc15', 3);
+
+        if (gate.hp <= 0) {
+          if (gate.rewardType === 'squad') {
+            squadCount += gate.rewardVal;
+            fireInterval = Math.max(0.085, fireInterval * 0.97);
+            addFloater('+1 SOLDIER!', gx, gy - 10, '#60a5fa');
+            playTone(780, 'triangle', 0.14, 0.07);
+          } else {
+            bulletDamage += gate.rewardVal;
+            squadCount += 2;
+            addFloater('+99 POWER!', gx, gy - 10, '#facc15');
+            playTone(980, 'sawtooth', 0.2, 0.08);
+            shakeTime = 0.15;
+          }
+          gates.splice(g, 1);
+          updateHUD();
+        }
+        break;
+      }
+    }
+    if (hit) {
+      bullets.splice(i, 1);
+      continue;
+    }
+
+    // Check Barrier
+    if (barrier && Math.abs(b.t - barrier.t) < 0.025 && Math.abs(b.nx) < 0.56) {
+      barrier.hp -= b.dmg;
+      hit = true;
+      addParticles(projX(b.nx, barrier.t), projY(barrier.t), '#94a3b8', 3);
+      if (barrier.hp <= 0) {
+        addFloater('GATE SMASHED!', projX(0, barrier.t), projY(barrier.t), '#fb923c');
+        addParticles(projX(0, barrier.t), projY(barrier.t), '#f97316', 18);
+        playTone(180, 'sawtooth', 0.25, 0.09);
+        shakeTime = 0.2;
+        barrier = null;
+      }
+      bullets.splice(i, 1);
+      continue;
+    }
+
+    // Check Zombies
+    for (let z = zombies.length - 1; z >= 0; z--) {
+      const zom = zombies[z];
+      if (Math.abs(b.t - zom.t) < 0.025 && Math.abs(b.nx - zom.nx) < 0.085) {
+        zom.hp -= b.dmg;
+        hit = true;
+        const zx = projX(zom.nx, zom.t);
+        const zy = projY(zom.t);
+        if (zom.hp <= 0) {
+          addParticles(zx, zy, '#e2e8f0', 5);
+          zombies.splice(z, 1);
+          score += 10;
+          playTone(300, 'sine', 0.05, 0.03);
+        }
+        break;
+      }
+    }
+    if (hit) {
+      bullets.splice(i, 1);
+      updateHUD();
+      continue;
+    }
+
+    // Check Boss
+    if (boss && Math.abs(b.t - boss.t) < 0.045 && Math.abs(b.nx - boss.nx) < 0.18) {
+      boss.hp -= b.dmg;
+      const bx = projX(boss.nx, boss.t);
+      const by = projY(boss.t);
+      addParticles(bx, by, '#ef4444', 4);
+      if (boss.hp <= 0) {
+        addFloater('BOSS DEFEATED! +500', bx, by, '#facc15');
+        addParticles(bx, by, '#ef4444', 28);
+        playTone(150, 'sawtooth', 0.35, 0.1);
+        score += 500;
+        shakeTime = 0.3;
+        boss = null;
+      }
+      bullets.splice(i, 1);
+      updateHUD();
+    }
+  }
+
+  // Move Barrier
+  if (barrier) {
+    barrier.t += barrier.speed * dt;
+    if (barrier.t >= 0.91) {
+      triggerGameOver();
+      return;
+    }
+  }
+
+  // Move Zombies
+  for (let i = 0; i < zombies.length; i++) {
+    const z = zombies[i];
+    z.wobble += dt * 7;
+    let maxT = barrier ? barrier.t - 0.03 : 0.96;
+    if (z.t < maxT) {
+      z.t += z.speed * dt;
+    }
+    if (z.t >= 0.92) {
+      triggerGameOver();
+      return;
+    }
+  }
+
+  // Move Boss
+  if (boss) {
+    let maxT = barrier ? barrier.t - 0.05 : 0.96;
+    if (boss.t < maxT) {
+      boss.t += boss.speed * dt;
+    }
+    boss.nx = Math.sin(performance.now() * 0.0015) * 0.32;
+    if (boss.t >= 0.91) {
+      triggerGameOver();
+      return;
+    }
+  }
+
+  // Update Particles & Floaters
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.life -= dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+  for (let i = floaters.length - 1; i >= 0; i--) {
+    const f = floaters[i];
+    f.y -= 38 * dt;
+    f.life -= dt;
+    if (f.life <= 0) floaters.splice(i, 1);
+  }
+
+  // Check Wave Clear
+  if (zombies.length === 0 && !boss) {
+    running = false;
+    wave++;
+    titleText.textContent = `WAVE ${wave - 1} CLEARED!`;
+    subText.textContent = `SCORE: ${score}`;
+    descText.textContent = `Your squad & upgrades carry over to Wave ${wave}. Get ready for a bigger horde!`;
+    startBtn.textContent = `NEXT WAVE (${wave})`;
+    startBtn.dataset.mode = 'next';
+    overlay.style.display = 'flex';
+  }
+}
+
+function triggerGameOver() {
+  running = false;
+  titleText.textContent = 'OVERRUN!';
+  subText.textContent = `FINAL SCORE: ${score}`;
+  descText.textContent = 'The zombie horde broke through your defense line. Upgrade faster next time!';
+  startBtn.textContent = 'PLAY AGAIN';
+  startBtn.dataset.mode = 'restart';
+  overlay.style.display = 'flex';
+  playTone(110, 'sawtooth', 0.4, 0.1);
+}
+
+function draw() {
+  ctx.save();
+  if (shakeTime > 0) {
+    ctx.translate((Math.random() - 0.5) * 8, (Math.random() - 0.5) * 8);
+  }
+
+  // Dark Dungeon Backdrop
+  ctx.fillStyle = '#181c26';
+  ctx.fillRect(0, 0, W, H);
+
+  // Glowing Green Torch Crystals on Left Wall
+  const torchY = H * 0.66;
+  const glow = ctx.createRadialGradient(24, torchY, 4, 24, torchY, 65);
+  glow.addColorStop(0, 'rgba(34, 197, 94, 0.65)');
+  glow.addColorStop(1, 'rgba(34, 197, 94, 0)');
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, torchY - 70, 95, 140);
+
+  // Stone Bridge / Road Polygon
+  const tl = projX(-1, 0), tr = projX(1, 0);
+  const bl = projX(-1, 1), br = projX(1, 1);
+  const roadGrad = ctx.createLinearGradient(0, projY(0), 0, projY(1));
+  roadGrad.addColorStop(0, '#272b38');
+  roadGrad.addColorStop(1, '#3b4052');
+  ctx.fillStyle = roadGrad;
+  ctx.beginPath();
+  ctx.moveTo(tl, projY(0));
+  ctx.lineTo(tr, projY(0));
+  ctx.lineTo(br, projY(1));
+  ctx.lineTo(bl, projY(1));
+  ctx.closePath();
+  ctx.fill();
+
+  // Road Side Borders & Lane Dividers
+  ctx.strokeStyle = '#64748b';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(tl, projY(0)); ctx.lineTo(bl, projY(1));
+  ctx.moveTo(tr, projY(0)); ctx.lineTo(br, projY(1));
+  ctx.stroke();
+
+  // Center corridor rails
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+  ctx.lineWidth = 2;
+  [-0.57, 0.57].forEach(railNx => {
+    ctx.beginPath();
+    ctx.moveTo(projX(railNx, 0), projY(0));
+    ctx.lineTo(projX(railNx, 1), projY(1));
+    ctx.stroke();
+  });
+
+  // Perspective Horizontal Stone Lines
+  ctx.strokeStyle = 'rgba(15, 23, 42, 0.45)';
+  ctx.lineWidth = 1.5;
+  for (let i = 0; i < 14; i++) {
+    const t = ((i + tileOffset) / 14);
+    const y = projY(t);
+    ctx.beginPath();
+    ctx.moveTo(projX(-1, t), y);
+    ctx.lineTo(projX(1, t), y);
+    ctx.stroke();
+  }
+
+  // Draw Side Gates (+1 Blue Left, +99 Yellow Right) sorted back-to-front
+  const sortedGates = [...gates].sort((a, b) => a.t - b.t);
+  for (const g of sortedGates) {
+    const s = scaleAt(g.t);
+    const gx = projX(g.nx, g.t);
+    const gy = projY(g.t);
+    const bw = roadHalfW(g.t) * 0.36;
+    const bh = 28 * s;
+
+    const isBlue = g.side === 'left';
+    ctx.fillStyle = isBlue ? '#1d4ed8' : '#ca8a04';
+    ctx.fillRect(gx - bw / 2, gy - bh * 0.7, bw, bh);
+
+    ctx.fillStyle = isBlue ? '#3b82f6' : '#facc15';
+    ctx.fillRect(gx - bw / 2, gy - bh, bw, bh * 0.72);
+
+    ctx.strokeStyle = isBlue ? '#93c5fd' : '#fef08a';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(gx - bw / 2, gy - bh, bw, bh * 0.72);
+
+    ctx.fillStyle = isBlue ? '#ffffff' : '#1e1b4b';
+    ctx.font = `900 ${Math.max(10, Math.round(14 * s))}px sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(g.label, gx, gy - bh * 0.62);
+  }
+
+  // Draw Boss (back of horde)
+  if (boss) {
+    const s = scaleAt(boss.t);
+    const bx = projX(boss.nx, boss.t);
+    const by = projY(boss.t);
+    const r = 26 * s;
+
+    ctx.fillStyle = '#7f1d1d';
+    ctx.beginPath();
+    ctx.arc(bx, by - r * 0.6, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#f87171';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    ctx.fillStyle = '#fef2f2';
+    ctx.beginPath();
+    ctx.arc(bx, by - r * 0.75, r * 0.62, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#ef4444';
+    ctx.fillRect(bx - r * 0.3, by - r * 0.85, r * 0.2, r * 0.16);
+    ctx.fillRect(bx + r * 0.1, by - r * 0.85, r * 0.2, r * 0.16);
+
+    const barW = 54 * s;
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(bx - barW / 2, by - r * 1.85, barW, 6 * s);
+    ctx.fillStyle = '#ef4444';
+    ctx.fillRect(bx - barW / 2, by - r * 1.85, barW * Math.max(0, boss.hp / boss.maxHp), 6 * s);
+  }
+
+  // Draw Skeleton Zombie Horde (sorted back-to-front)
+  const sortedZombies = [...zombies].sort((a, b) => a.t - b.t);
+  for (const z of sortedZombies) {
+    const s = scaleAt(z.t);
+    const zx = projX(z.nx, z.t) + Math.sin(z.wobble) * 1.5;
+    const zy = projY(z.t);
+    const r = 8.5 * s;
+
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.beginPath();
+    ctx.ellipse(zx, zy, r * 0.9, r * 0.45, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#f1f5f9';
+    ctx.beginPath();
+    ctx.arc(zx, zy - r * 0.85, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.arc(zx - r * 0.32, zy - r * 0.9, r * 0.22, 0, Math.PI * 2);
+    ctx.arc(zx + r * 0.32, zy - r * 0.9, r * 0.22, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Draw Metal Hazard Barrier Gate
+  if (barrier) {
+    const s = scaleAt(barrier.t);
+    const y = projY(barrier.t);
+    const leftX = projX(-0.55, barrier.t);
+    const rightX = projX(0.55, barrier.t);
+    const bw = rightX - leftX;
+    const bh = 26 * s;
+
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(leftX, y - bh, bw, bh);
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(leftX, y - bh, bw, bh);
+
+    ctx.fillStyle = '#facc15';
+    ctx.fillRect(leftX, y - bh, bw, 5 * s);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `900 ${Math.max(12, Math.round(16 * s))}px sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(Math.ceil(barrier.hp), (leftX + rightX) / 2, y - bh * 0.42);
+  }
+
+  // Draw Bullets
+  for (const b of bullets) {
+    const s = scaleAt(b.t);
+    const bx = projX(b.nx, b.t);
+    const by = projY(b.t);
+    ctx.fillStyle = b.isMega ? '#facc15' : '#38bdf8';
+    ctx.beginPath();
+    ctx.ellipse(bx, by, (b.isMega ? 4 : 2.8) * s, 9 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Draw Player Squad (Blue Helmet Soldiers at bottom)
+  const displaySoldiers = Math.min(squadCount, 12);
+  const spread = Math.min(0.24, (displaySoldiers - 1) * 0.025);
+  for (let i = 0; i < displaySoldiers; i++) {
+    const frac = displaySoldiers === 1 ? 0 : (i / (displaySoldiers - 1) - 0.5);
+    const sNx = Math.max(-0.85, Math.min(0.85, playerNx + frac * spread));
+    const px = projX(sNx, 0.96);
+    const py = projY(0.96);
+
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    ctx.beginPath();
+    ctx.ellipse(px, py + 4, 12, 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#1e3a8a';
+    ctx.beginPath();
+    ctx.arc(px, py - 6, 10, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#3b82f6';
+    ctx.beginPath();
+    ctx.arc(px, py - 12, 9, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#93c5fd';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(px + 5, py - 18, 4, 11);
+  }
+
+  // Draw Particles
+  for (const p of particles) {
+    ctx.fillStyle = p.color;
+    ctx.globalAlpha = Math.max(0, p.life * 2);
+    ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+  }
+  ctx.globalAlpha = 1;
+
+  // Draw Floating Texts
+  for (const f of floaters) {
+    ctx.fillStyle = f.color;
+    ctx.font = '900 15px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(f.text, f.x, f.y);
+  }
+
+  ctx.restore();
+}
+
+let lastTime = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - lastTime) / 1000);
+  lastTime = now;
+  if (running) update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
