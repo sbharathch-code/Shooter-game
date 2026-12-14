@@ -12,6 +12,18 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Locate project directory
+        id: find_dir
+        run: |
+          FILE=$(find . -maxdepth 3 -name "settings.gradle" | head -n 1)
+          if [ -z "$FILE" ]; then
+            echo "ERROR: settings.gradle, build.gradle, app/ എന്നീ ഫയലുകൾ repository-യിൽ Upload ചെയ്തിട്ടില്ല!"
+            exit 1
+          fi
+          DIR=$(dirname "$FILE")
+          echo "project_dir=$DIR" >> $GITHUB_OUTPUT
+          echo "Found Gradle project in: $DIR"
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -24,11 +36,12 @@ jobs:
           gradle-version: '8.7'
 
       - name: Build Debug APK
+        working-directory: ${{ steps.find_dir.outputs.project_dir }}
         run: gradle assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: Z-Shooter-Horde-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ steps.find_dir.outputs.project_dir }}/app/build/outputs/apk/debug/app-debug.apk
           
